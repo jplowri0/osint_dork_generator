@@ -380,9 +380,24 @@ def prompt_input(label: str, required: bool = False) -> str:
         print(f"    {RED}This field is required.{RESET}")
 
 
+def prompt_multi(label: str) -> list[str]:
+    """Prompt for one or more values. Empty input ends the loop."""
+    values: list[str] = []
+    first_val = input(f"  {CYAN}>{RESET} {label} {DIM}(optional, Enter to skip){RESET}: ").strip()
+    if not first_val:
+        return values
+    values.append(first_val)
+    while True:
+        more = input(f"  {CYAN}>{RESET} Another {label.lower()}? {DIM}(Enter to stop){RESET}: ").strip()
+        if not more:
+            break
+        values.append(more)
+    return values
+
+
 # ─── Main ─────────────────────────────────────────────────────────────────────
 
-def collect_args() -> dict[str, str]:
+def collect_args() -> dict:
     """Parse CLI flags or fall back to interactive prompts."""
     parser = argparse.ArgumentParser(
         description="Generate Google Dork queries for OSINT people investigations.",
@@ -392,8 +407,10 @@ def collect_args() -> dict[str, str]:
     parser.add_argument("-f", "--first",   help="First name")
     parser.add_argument("-l", "--last",    help="Last name")
     parser.add_argument("-c", "--company", help="Company / organisation")
-    parser.add_argument("-p", "--phone",   help="Phone number (any format)")
-    parser.add_argument("-e", "--email",   help="Email address")
+    parser.add_argument("-p", "--phone",   nargs="+", default=[],
+                        help="Phone number(s) — repeat for multiple")
+    parser.add_argument("-e", "--email",   nargs="+", default=[],
+                        help="Email address(es) — repeat for multiple")
     parser.add_argument("--country",       help="Country")
     parser.add_argument("--city",          help="City")
     parser.add_argument("--state",         help="State / Province")
@@ -410,8 +427,8 @@ def collect_args() -> dict[str, str]:
         first   = args.first   or prompt_input("First name", required=True)
         last    = args.last    or prompt_input("Last name",  required=True)
         company = args.company or prompt_input("Company / organisation")
-        phone   = args.phone   or prompt_input("Phone number")
-        email   = args.email   or prompt_input("Email address")
+        phones  = args.phone   or prompt_multi("Phone number")
+        emails  = args.email   or prompt_multi("Email address")
 
         # Ask whether they want the extended location fields
         if input(f"\n  {CYAN}>{RESET} Add location fields? (y/N): ").strip().lower() == "y":
@@ -430,8 +447,8 @@ def collect_args() -> dict[str, str]:
         first   = args.first
         last    = args.last
         company = args.company or ""
-        phone   = args.phone   or ""
-        email   = args.email   or ""
+        phones  = args.phone   or []
+        emails  = args.email   or []
         country = args.country or ""
         city    = args.city    or ""
         state   = args.state   or ""
@@ -445,8 +462,10 @@ def collect_args() -> dict[str, str]:
         "first_initial": first[0].lower() if first else "",
         "name":          f"{first} {last}",
         "company":       company,
-        "phone":         phone,
-        "email":         email,
+        "phone":         "",      # set dynamically during generation
+        "email":         "",      # set dynamically during generation
+        "_phones":       phones,
+        "_emails":       emails,
         "country":       country,
         "city":          city,
         "state":         state,
@@ -456,27 +475,75 @@ def collect_args() -> dict[str, str]:
     }
 
 
-def generate_dorks(values: dict[str, str]) -> list[tuple[str, str, str]]:
-    """Return a list of (category, description, rendered_query) tuples."""
+def generate_dorks(values: dict) -> list[tuple[str, str, str]]:
+    """Return a list of (category, description, rendered_query) tuples.
+
+    Templates containing {phone} are expanded once per phone number.
+    Templates containing {email} are expanded once per email address.
+    Templates containing both are expanded for every combination.
+    Templates containing neither are rendered once.
+    """
+    phones = values.get("_phones", [])
+    emails = values.get("_emails", [])
     results: list[tuple[str, str, str]] = []
+    seen: set[str] = set()  # deduplicate identical rendered queries
+
     for category, desc, template in DORK_TEMPLATES:
-        if can_render(template, values):
-            query = render(template, values)
-            results.append((category, desc, query))
+        uses_phone = "{phone}" in template
+        uses_email = "{email}" in template
+
+        # Build the list of (phone, email) pairs to iterate over
+        if uses_phone and uses_email:
+            pairs = [(p, e) for p in phones for e in emails]
+        elif uses_phone:
+            pairs = [(p, "") for p in phones]
+        elif uses_email:
+            pairs = [("", e) for e in emails]
+        else:
+            pairs = [("", "")]
+
+        for p, e in pairs:
+            vals = {**values, "phone": p, "email": e}
+            if not can_render(template, vals):
+                continue
+            query = render(template, vals)
+            if query in seen:
+                continue
+            seen.add(query)
+
+            # Annotate the description with which phone/email if multiples exist
+            d = desc
+            if uses_phone and len(phones) > 1 and p:
+                d += f" [{p}]"
+            if uses_email and len(emails) > 1 and e:
+                d += f" [{e}]"
+
+            results.append((category, d, query))
+
     return results
 
 
-def print_dorks(dorks: list[tuple[str, str, str]], values: dict[str, str]) -> str:
-    """Pretty-print dorks grouped by category. Returns the plain-text version."""
+def print_dorks(dorks: list[tuple[str, str, str]], values: dict) -> str:
+    """Pretty-print dorks grouped by category. Returns the plain text version."""
     show_urls = bool(values.get("_urls"))
     lines: list[str] = []
     current_cat = ""
     count = 0
 
+    phones = values.get("_phones", [])
+    emails = values.get("_emails", [])
+    detail_parts = []
+    if values["company"]:
+        detail_parts.append(values["company"])
+    if phones:
+        detail_parts.append(f"{len(phones)} phone(s)")
+    if emails:
+        detail_parts.append(f"{len(emails)} email(s)")
+
     header = (
         f"\n{'=' * 72}\n"
         f"  OSINT Dorks for: {values['name']}"
-        + (f" | {values['company']}" if values['company'] else "")
+        + (f" | {' | '.join(detail_parts)}" if detail_parts else "")
         + f"\n  Generated: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}"
         + f"\n{'=' * 72}"
     )
@@ -511,59 +578,54 @@ def print_dorks(dorks: list[tuple[str, str, str]], values: dict[str, str]) -> st
     return "\n".join(lines)
 
 
-def export_markdown(dorks: list[tuple[str, str, str]], values: dict[str, str]) -> str:
-    """Write dorks to a Markdown file named First_Last_Timestamp.md and return the path."""
+def export_txt(dorks: list[tuple[str, str, str]], values: dict) -> str:
+    """Write dorks to a .txt file named First_Last_Timestamp.txt and return the path."""
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-    filename = f"{values['first']}_{values['last']}_{timestamp}.md"
+    filename = f"{values['first']}_{values['last']}_{timestamp}.txt"
 
-    # Use the -o directory if provided, otherwise current working directory
     outdir = values.get("_output_dir", "")
     filepath = os.path.join(outdir, filename) if outdir else filename
 
-    show_urls = bool(values.get("_urls"))
     generated = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    phones = values.get("_phones", [])
+    emails = values.get("_emails", [])
     current_cat = ""
     count = 0
 
     lines: list[str] = []
-    lines.append(f"# OSINT Dork Report: {values['name']}")
+    lines.append(f"OSINT Dork Report: {values['name']}")
+    lines.append(f"{'=' * 72}")
     if values["company"]:
-        lines.append(f"**Company:** {values['company']}  ")
-    if values["email"]:
-        lines.append(f"**Email:** {values['email']}  ")
-    if values["phone"]:
-        lines.append(f"**Phone:** {values['phone']}  ")
+        lines.append(f"Company:  {values['company']}")
+    if emails:
+        lines.append(f"Email(s): {', '.join(emails)}")
+    if phones:
+        lines.append(f"Phone(s): {', '.join(phones)}")
 
     loc_parts = [v for k in ("city", "state", "country", "postal") if (v := values.get(k))]
     if loc_parts:
-        lines.append(f"**Location:** {', '.join(loc_parts)}  ")
+        lines.append(f"Location: {', '.join(loc_parts)}")
 
-    lines.append(f"\n**Generated:** {generated}  ")
-    lines.append(f"**Total dorks:** {len(dorks)}")
-    lines.append("")
-    lines.append("---")
+    lines.append(f"Generated: {generated}")
+    lines.append(f"Total dorks: {len(dorks)}")
+    lines.append(f"{'=' * 72}")
     lines.append("")
 
     for category, desc, query in dorks:
         if category != current_cat:
             current_cat = category
-            lines.append(f"## {category}")
+            lines.append(f"── {category} {'─' * (66 - len(category))}")
             lines.append("")
 
         count += 1
-        lines.append(f"**[{count:02d}]** {desc}  ")
-        lines.append(f"```")
-        lines.append(query)
-        lines.append(f"```")
-
-        if show_urls:
-            url = google_url(query)
-            lines.append(f"[Open in Google]({url})  ")
-
+        lines.append(f"[{count:02d}] {desc}")
+        lines.append(f"     {query}")
+        url = google_url(query)
+        lines.append(f"     {url}")
         lines.append("")
 
-    lines.append("---")
-    lines.append(f"*Generated by DORPK v1.0 — {generated}*")
+    lines.append(f"{'=' * 72}")
+    lines.append(f"Generated by DORPK v1.0 — {generated}")
 
     with open(filepath, "w") as fh:
         fh.write("\n".join(lines) + "\n")
@@ -581,11 +643,11 @@ def main() -> None:
 
     plain = print_dorks(dorks, values)
 
-    # Always export Markdown report
-    md_path = export_markdown(dorks, values)
-    print(f"{GREEN}  Markdown report saved to: {md_path}{RESET}")
+    # Always export txt report with bare clickable URLs
+    txt_path = export_txt(dorks, values)
+    print(f"{GREEN}  Report saved to: {txt_path}{RESET}")
 
-    # Optionally also write the plain text version
+    # Optionally also write the plain terminal version
     outfile = values.get("_output", "")
     if outfile:
         with open(outfile, "w") as fh:
