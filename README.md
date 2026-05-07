@@ -1,4 +1,4 @@
-# DORPK — Google Dork OSINT People Recon Kit
+# DORPK Google Dork OSINT People Recon Kit
 
 A zero dependency Python script that generates categorised Google Dork queries for OSINT people investigations. Feed it identity fields — name, company, phone, email, location — and it produces targeted search queries you can paste straight into Google.
 
@@ -24,12 +24,12 @@ python3 google_dork_osint.py -f Jane -l Smith
 python3 google_dork_osint.py \
   -f Jane -l Smith \
   -c "Initech Corp" \
-  -p "+61400123456" \
+  -p "+447771123123" \
   -e jane.smith@initech.com \
-  --country Australia \
-  --city Melbourne \
-  --state Victoria \
-  --postal 3000
+  --country United Kindom \
+  --city Brighton \
+  --state Sussex \
+  --postal "BN1 1AA"
 
 # With clickable Google URLs
 python3 google_dork_osint.py -f Jane -l Smith -c Initech --urls
