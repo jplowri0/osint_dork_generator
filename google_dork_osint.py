@@ -1,0 +1,467 @@
+#!/usr/bin/env python3
+"""
+google_dork_osint.py — Google Dork generator for OSINT people investigations.
+
+No external dependencies. Takes identity fields as input and produces
+categorised Google Dork queries you can paste straight into a browser.
+
+Usage:
+    python3 google_dork_osint.py                        # interactive prompts
+    python3 google_dork_osint.py --first John --last Doe --company Acme
+    python3 google_dork_osint.py -f John -l Doe -c Acme -p "+61400123456" -e john@acme.com
+    python3 google_dork_osint.py -f John -l Doe -c Acme --country Australia --city Melbourne --state Victoria
+"""
+
+import argparse
+import sys
+import urllib.parse
+from datetime import datetime
+
+# ─── Colour helpers (ANSI, degrades gracefully) ──────────────────────────────
+
+BOLD  = "\033[1m"
+DIM   = "\033[2m"
+CYAN  = "\033[96m"
+GREEN = "\033[92m"
+YELLOW = "\033[93m"
+RED   = "\033[91m"
+RESET = "\033[0m"
+
+BANNER = rf"""
+{CYAN}{BOLD}
+   ██████╗  ██████╗  ██████╗ ██████╗ ██╗  ██╗
+   ██╔══██╗██╔═══██╗██╔══██╗██╔══██╗██║ ██╔╝
+   ██║  ██║██║   ██║██████╔╝██████╔╝█████╔╝
+   ██║  ██║██║   ██║██╔══██╗██╔═══╝ ██╔═██╗
+   ██████╔╝╚██████╔╝██║  ██║██║     ██║  ╚██╗
+   ╚═════╝  ╚═════╝ ╚═╝  ╚═╝╚═╝     ╚═╝   ╚═╝
+{RESET}{DIM}   Google Dork OSINT Generator — v1.0{RESET}
+"""
+
+
+# ─── Dork definitions ────────────────────────────────────────────────────────
+# Each entry: (category, description, query_template)
+# Placeholders: {name}, {first}, {last}, {company}, {phone}, {email},
+#               {country}, {city}, {state}, {postal}
+# A dork is only emitted when every placeholder it uses has a value.
+
+DORK_TEMPLATES: list[tuple[str, str, str]] = [
+
+    # ── Documents & file types ────────────────────────────────────────────
+    ("Documents",
+     "PDFs mentioning name + company (resumes, org charts, bios)",
+     '"{name}" "{company}" filetype:pdf'),
+
+    ("Documents",
+     "Spreadsheets / CSVs mentioning name + company (contact lists, directories)",
+     '"{name}" "{company}" filetype:csv'),
+
+    ("Documents",
+     "Excel files mentioning name + company",
+     '"{name}" "{company}" filetype:xlsx'),
+
+    ("Documents",
+     "Word docs mentioning name + company (letters, memos, policies)",
+     '"{name}" "{company}" filetype:docx'),
+
+    ("Documents",
+     "Presentations mentioning name + company (conference talks, slide decks)",
+     '"{name}" "{company}" filetype:pptx'),
+
+    ("Documents",
+     "Plain text files mentioning name + company (logs, dumps, directory listings)",
+     '"{name}" "{company}" filetype:txt'),
+
+    ("Documents",
+     "XML / JSON data mentioning name (API leaks, data exports)",
+     '"{name}" filetype:json OR filetype:xml'),
+
+    ("Documents",
+     "Surname-only + company in PDFs (catches nicknames, initials, married names)",
+     '"{last}" "{company}" filetype:pdf'),
+
+    # ── Username & email pattern discovery ────────────────────────────────
+    ("Username / Email Patterns",
+     "Common username formats (first.last, firstlast, first_last)",
+     '"{first}.{last}" OR "{first}{last}" OR "{first}_{last}" (site:github.com OR site:gitlab.com OR site:bitbucket.org)'),
+
+    ("Username / Email Patterns",
+     "Email address pattern guessing (first.last@ or firstlast@)",
+     '"{first}.{last}@" OR "{first}{last}@" OR "{last}.{first}@"'),
+
+    ("Username / Email Patterns",
+     "Email pattern + company domain (if domain matches company name)",
+     '"{first}.{last}@{company}" OR "{first}_{last}@{company}"'),
+
+    ("Username / Email Patterns",
+     "Initial + surname pattern (j.doe, jdoe style)",
+     '"{first_initial}.{last}" OR "{first_initial}{last}"'),
+
+    # ── Resume / CV exposure ──────────────────────────────────────────────
+    ("Resume / CV",
+     "Resume or CV documents for this person",
+     '"{name}" (inurl:resume OR inurl:cv OR intitle:resume OR intitle:cv) filetype:pdf'),
+
+    ("Resume / CV",
+     "Resume on common job-board hosting paths",
+     '"{name}" "{company}" (site:indeed.com OR site:glassdoor.com OR site:seek.com.au)'),
+
+    # ── Social media & profiles ───────────────────────────────────────────
+    ("Social Media",
+     "LinkedIn — surname + company (broader, catches middle names / name variations)",
+     '"{last}" "{company}" site:linkedin.com'),
+
+    ("Social Media",
+     "LinkedIn profile",
+     '"{name}" "{company}" site:linkedin.com'),
+
+    ("Social Media",
+     "X / Twitter profile",
+     '"{name}" (site:twitter.com OR site:x.com)'),
+
+    ("Social Media",
+     "Facebook profile",
+     '"{name}" site:facebook.com'),
+
+    ("Social Media",
+     "GitHub profile (developer footprint)",
+     '"{name}" site:github.com'),
+
+    ("Social Media",
+     "Reddit mentions",
+     '"{name}" site:reddit.com'),
+
+    ("Social Media",
+     "Medium / blog authorship",
+     '"{name}" (site:medium.com OR inurl:author)'),
+
+    ("Social Media",
+     "YouTube appearances or channel",
+     '"{name}" site:youtube.com'),
+
+    # ── Corporate / governance ────────────────────────────────────────────
+    ("Corporate",
+     "Board or leadership mentions",
+     '"{name}" "{company}" ("board of directors" OR "advisory board" OR "leadership team")'),
+
+    ("Corporate",
+     "SEC / regulatory filings (US-centric)",
+     '"{name}" site:sec.gov'),
+
+    ("Corporate",
+     "Company about/team pages",
+     '"{name}" "{company}" (inurl:about OR inurl:team OR inurl:people)'),
+
+    ("Corporate",
+     "Press releases or news quotes",
+     '"{name}" "{company}" ("press release" OR "said in a statement" OR "announced")'),
+
+    # ── Conference / public speaking ──────────────────────────────────────
+    ("Public Speaking",
+     "Conference talks, speaker bios, event appearances",
+     '"{name}" (conference OR speaker OR keynote OR panelist OR webinar)'),
+
+    # ── Phone / contact exposure ──────────────────────────────────────────
+    ("PII Exposure",
+     "Phone number exposure alongside name",
+     '"{name}" "{phone}"'),
+
+    ("PII Exposure",
+     "Email address exposure alongside name",
+     '"{name}" "{email}"'),
+
+    ("PII Exposure",
+     "Email + phone together (high-value PII leak)",
+     '"{email}" "{phone}"'),
+
+    ("PII Exposure",
+     "Email on paste / dump sites",
+     '"{email}" (site:pastebin.com OR site:paste.ee OR site:ghostbin.co)'),
+
+    ("PII Exposure",
+     "Name + address / location indicators",
+     '"{name}" "{city}" "{state}" (address OR directory OR "white pages")'),
+
+    ("PII Exposure",
+     "Postal code + name (voter rolls, public records)",
+     '"{name}" "{postal}" (directory OR records OR register)'),
+
+    # ── Data breach / credential exposure ─────────────────────────────────
+    ("Breach / Leak",
+     "Email in breach compilations or exposed databases",
+     '"{email}" (filetype:txt OR filetype:csv OR filetype:sql) (password OR passwd OR credentials)'),
+
+    ("Breach / Leak",
+     "Name in database dumps",
+     '"{name}" "{company}" (filetype:sql OR filetype:bak OR filetype:log)'),
+
+    # ── Location-enriched queries ─────────────────────────────────────────
+    ("Location",
+     "Name + company scoped to country",
+     '"{name}" "{company}" "{country}"'),
+
+    ("Location",
+     "Name scoped to city + state (local news, directories)",
+     '"{name}" "{city}" "{state}"'),
+
+    ("Location",
+     "Surname + city + state (broader — catches maiden/married name, nicknames)",
+     '"{last}" "{city}" "{state}"'),
+
+    ("Location",
+     "Name + company + city (local office / branch references)",
+     '"{name}" "{company}" "{city}"'),
+
+    # ── Name variations ───────────────────────────────────────────────────
+    ("Name Variations",
+     "Surname only + company (catches initials-only references, e.g. J. Doe)",
+     '"{last}" "{company}" -"{first}"'),
+
+    ("Name Variations",
+     "First name + company (catches misspelled or truncated surnames)",
+     '"{first}" "{company}" -"{last}"'),
+
+    ("Name Variations",
+     "Surname + phone (phone tied to family/household, not just individual)",
+     '"{last}" "{phone}"'),
+
+    ("Name Variations",
+     "Surname + email domain (catches other family/employees at same domain)",
+     '"{last}" "@{company}"'),
+
+    # ── Cached / archived ─────────────────────────────────────────────────
+    ("Archived",
+     "Wayback Machine / cached pages (content that may have been removed)",
+     '"{name}" "{company}" site:web.archive.org'),
+
+    # ── Miscellaneous ─────────────────────────────────────────────────────
+    ("Misc",
+     "Mentions in PDFs alongside any phone number pattern",
+     '"{name}" filetype:pdf (phone OR mobile OR tel OR contact)'),
+
+    ("Misc",
+     "Surname in open directory listings (broader catch than full name)",
+     '"{last}" intitle:"index of" (filetype:pdf OR filetype:csv OR filetype:xlsx)'),
+
+    ("Misc",
+     "Name on government / education domains",
+     '"{name}" (site:gov OR site:gov.au OR site:edu OR site:edu.au)'),
+
+    ("Misc",
+     "Surname on government / education domains (broader)",
+     '"{last}" "{company}" (site:gov OR site:gov.au OR site:edu OR site:edu.au)'),
+
+    ("Misc",
+     "Name on court / legal record sites",
+     '"{name}" (site:courtlistener.com OR site:law.com OR "court record" OR "case number")'),
+]
+
+
+# ─── Helpers ──────────────────────────────────────────────────────────────────
+
+# Map placeholder names → the arg keys that supply them
+PLACEHOLDER_TO_KEY = {
+    "{name}":          "name",
+    "{first}":         "first",
+    "{last}":          "last",
+    "{first_initial}": "first_initial",
+    "{company}":       "company",
+    "{phone}":         "phone",
+    "{email}":         "email",
+    "{country}":       "country",
+    "{city}":          "city",
+    "{state}":         "state",
+    "{postal}":        "postal",
+}
+
+# Sort longest-first so {first_initial} is replaced before {first}
+_SORTED_PLACEHOLDERS = sorted(PLACEHOLDER_TO_KEY.items(), key=lambda x: len(x[0]), reverse=True)
+
+
+def can_render(template: str, values: dict[str, str]) -> bool:
+    """Return True if every placeholder in `template` has a non-empty value.
+    Checks longest placeholders first so {first_initial} is matched before {first}."""
+    remaining = template
+    for ph, key in _SORTED_PLACEHOLDERS:
+        if ph in remaining:
+            if not values.get(key):
+                return False
+            # Remove matched placeholder so shorter substrings don't false-match
+            remaining = remaining.replace(ph, "")
+    return True
+
+
+def render(template: str, values: dict[str, str]) -> str:
+    """Substitute placeholders into a dork template (longest-first)."""
+    result = template
+    for ph, key in _SORTED_PLACEHOLDERS:
+        if ph in result:
+            result = result.replace(ph, values[key])
+    return result
+
+
+def google_url(query: str) -> str:
+    return "https://www.google.com/search?" + urllib.parse.urlencode({"q": query})
+
+
+def prompt_input(label: str, required: bool = False) -> str:
+    """Prompt the user interactively for a value."""
+    suffix = f" {RED}(required){RESET}" if required else f" {DIM}(optional, Enter to skip){RESET}"
+    while True:
+        val = input(f"  {CYAN}>{RESET} {label}{suffix}: ").strip()
+        if val or not required:
+            return val
+        print(f"    {RED}This field is required.{RESET}")
+
+
+# ─── Main ─────────────────────────────────────────────────────────────────────
+
+def collect_args() -> dict[str, str]:
+    """Parse CLI flags or fall back to interactive prompts."""
+    parser = argparse.ArgumentParser(
+        description="Generate Google Dork queries for OSINT people investigations.",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="If no flags are provided the script will prompt interactively.",
+    )
+    parser.add_argument("-f", "--first",   help="First name")
+    parser.add_argument("-l", "--last",    help="Last name")
+    parser.add_argument("-c", "--company", help="Company / organisation")
+    parser.add_argument("-p", "--phone",   help="Phone number (any format)")
+    parser.add_argument("-e", "--email",   help="Email address")
+    parser.add_argument("--country",       help="Country")
+    parser.add_argument("--city",          help="City")
+    parser.add_argument("--state",         help="State / Province")
+    parser.add_argument("--postal",        help="Postal / ZIP code")
+    parser.add_argument("-o", "--output",  help="Write dorks to a text file as well")
+    parser.add_argument("--urls",          action="store_true",
+                        help="Also print clickable Google search URLs")
+    args = parser.parse_args()
+
+    # If the two required fields aren't supplied via flags, go interactive
+    if not args.first or not args.last:
+        print(BANNER)
+        print(f"  {BOLD}Enter target details below.{RESET}\n")
+        first   = args.first   or prompt_input("First name", required=True)
+        last    = args.last    or prompt_input("Last name",  required=True)
+        company = args.company or prompt_input("Company / organisation")
+        phone   = args.phone   or prompt_input("Phone number")
+        email   = args.email   or prompt_input("Email address")
+
+        # Ask whether they want the extended location fields
+        if input(f"\n  {CYAN}>{RESET} Add location fields? (y/N): ").strip().lower() == "y":
+            country = prompt_input("Country")
+            city    = prompt_input("City")
+            state   = prompt_input("State / Province")
+            postal  = prompt_input("Postal / ZIP code")
+        else:
+            country = city = state = postal = ""
+
+        output_file = args.output
+        show_urls   = args.urls or (
+            input(f"\n  {CYAN}>{RESET} Include clickable Google URLs? (y/N): ").strip().lower() == "y"
+        )
+    else:
+        first   = args.first
+        last    = args.last
+        company = args.company or ""
+        phone   = args.phone   or ""
+        email   = args.email   or ""
+        country = args.country or ""
+        city    = args.city    or ""
+        state   = args.state   or ""
+        postal  = args.postal  or ""
+        output_file = args.output
+        show_urls   = args.urls
+
+    return {
+        "first":         first,
+        "last":          last,
+        "first_initial": first[0].lower() if first else "",
+        "name":          f"{first} {last}",
+        "company":       company,
+        "phone":         phone,
+        "email":         email,
+        "country":       country,
+        "city":          city,
+        "state":         state,
+        "postal":        postal,
+        "_output":       output_file or "",
+        "_urls":         "1" if show_urls else "",
+    }
+
+
+def generate_dorks(values: dict[str, str]) -> list[tuple[str, str, str]]:
+    """Return a list of (category, description, rendered_query) tuples."""
+    results: list[tuple[str, str, str]] = []
+    for category, desc, template in DORK_TEMPLATES:
+        if can_render(template, values):
+            query = render(template, values)
+            results.append((category, desc, query))
+    return results
+
+
+def print_dorks(dorks: list[tuple[str, str, str]], values: dict[str, str]) -> str:
+    """Pretty-print dorks grouped by category. Returns the plain-text version."""
+    show_urls = bool(values.get("_urls"))
+    lines: list[str] = []
+    current_cat = ""
+    count = 0
+
+    header = (
+        f"\n{'=' * 72}\n"
+        f"  OSINT Dorks for: {values['name']}"
+        + (f" | {values['company']}" if values['company'] else "")
+        + f"\n  Generated: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}"
+        + f"\n{'=' * 72}"
+    )
+    print(f"{BOLD}{GREEN}{header}{RESET}")
+    lines.append(header)
+
+    for category, desc, query in dorks:
+        if category != current_cat:
+            current_cat = category
+            cat_hdr = f"\n── {category} {'─' * (66 - len(category))}"
+            print(f"\n{BOLD}{YELLOW}{cat_hdr}{RESET}")
+            lines.append(cat_hdr)
+
+        count += 1
+        desc_line = f"  [{count:02d}] {desc}"
+        query_line = f"       {query}"
+        print(f"{DIM}{desc_line}{RESET}")
+        print(f"  {CYAN}{query_line}{RESET}")
+        lines.append(desc_line)
+        lines.append(query_line)
+
+        if show_urls:
+            url = google_url(query)
+            url_line = f"       → {url}"
+            print(f"  {DIM}{url_line}{RESET}")
+            lines.append(url_line)
+
+    summary = f"\n{'=' * 72}\n  Total dorks generated: {count}\n{'=' * 72}\n"
+    print(f"{BOLD}{GREEN}{summary}{RESET}")
+    lines.append(summary)
+
+    return "\n".join(lines)
+
+
+def main() -> None:
+    values = collect_args()
+    dorks = generate_dorks(values)
+
+    if not dorks:
+        print(f"\n{RED}No dorks could be generated — at minimum, first + last name are required.{RESET}")
+        sys.exit(1)
+
+    plain = print_dorks(dorks, values)
+
+    # Optionally write to file
+    outfile = values.get("_output", "")
+    if outfile:
+        with open(outfile, "w") as fh:
+            fh.write(plain)
+        print(f"{GREEN}  Dorks also written to: {outfile}{RESET}\n")
+
+
+if __name__ == "__main__":
+    main()
